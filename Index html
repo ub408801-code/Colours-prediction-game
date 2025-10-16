@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Ultimate AI Wingo Tool - Live Auto-Save</title>
+
+<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
+
+<style>
+body{font-family:Arial;text-align:center;background:#f9f9f9;margin:20px;}
+button{margin:5px;padding:8px 18px;font-size:16px;border-radius:5px;cursor:pointer;}
+button:hover{background-color:#ddd;}
+ul{list-style:none;padding:0;max-height:250px;overflow-y:auto;width:360px;margin:auto;background:#fff;border:1px solid #ccc;border-radius:5px;}
+.scoreboard,.analytics{margin:20px;font-size:18px;}
+.timers p{font-size:16px;margin:5px;}
+.prediction-high{color:green;font-weight:bold;}
+.prediction-low{color:red;font-weight:bold;}
+.highlight-btn{animation:blink 1s infinite;}
+@keyframes blink{0%,50%,100%{background-color:yellow;}25%,75%{background-color:initial;}}
+#easy-trend-timer{font-size:20px;font-weight:bold;color:red;margin:10px;}
+</style>
+
+<audio id="trendAudio">
+<source src="https://www.soundjay.com/button/beep-07.wav" type="audio/wav">
+</audio>
+
+<script>
+// ----- Firebase Config -----
+const firebaseConfig = {
+  apiKey:"YOUR_API_KEY",
+  authDomain:"YOUR_PROJECT.firebaseapp.com",
+  projectId:"YOUR_PROJECT_ID",
+  storageBucket:"YOUR_PROJECT.appspot.com",
+  messagingSenderId:"YOUR_SENDER_ID",
+  appId:"YOUR_APP_ID"
+};
+firebase.initializeApp(firebaseConfig);
+const db=firebase.firestore();
+const roundsCollection=db.collection("rounds");
+
+// ----- State -----
+let history=[],wins30=0,losses30=0,wins60=0,losses60=0;
+let periods=["Alpha","Bravo","Charlie","Delta","Echo","Foxtrot","Golf","Hotel","India","Juliet","Kilo","Lima","Mike","November","Oscar","Papa","Quebec","Romeo"];
+let periodIndex30=0,periodIndex60=0;
+let timer30=30,timer60=60;
+const today=new Date().toISOString().split('T')[0];
+const trendAudio=document.getElementById("trendAudio");
+if("Notification" in window && Notification.permission!=="granted"){Notification.requestPermission();}
+
+// ----- Timers -----
+function updateTimers(){
+  document.getElementById('timer-30').textContent=timer30;
+  document.getElementById('timer-60').textContent=timer60;
+  timer30--;timer60--;
+  if(timer30<0){timer30=30;periodIndex30=(periodIndex30+1)%periods.length;}
+  if(timer60<0){timer60=60;periodIndex60=(periodIndex60+1)%periods.length;}
+  document.getElementById('period-30').textContent=periods[periodIndex30];
+  document.getElementById('period-60').textContent=periods[periodIndex60];
+}
+
+// ----- Single Round Prediction (AI + History) -----
+function getPrediction(){
+  if(history.length===0) return {prediction:'Big',probability:80};
+
+  let histCount={Big:0,Small:0};
+  history.forEach((r,i)=>{let weight=i>=history.length-10?3:1; histCount[r.result]+=weight;});
+  let histPred=histCount.Big>=histCount.Small?'Big':'Small';
+  let histProb=Math.round(Math.max(histCount.Big,histCount.Small)/Math.max(histCount.Big+histCount.Small,1)*100);
+
+  let streak=1;
+  for(let i=history.length-2;i>=0;i--){if(history[i].result===history[i+1].result) streak++; else break;}
+  let aiPred=streak>=3? (history[history.length-1].result==='Big'?'Small':'Big') : histPred;
+  let aiProb=streak>=3? 100 : Math.max(histProb,70);
+
+  let finalPred=aiPred;
+  let finalProb=Math.round((aiProb+histProb)/2);
+  return {prediction:finalPred,probability:finalProb};
+}
+function getPredictionAtRound(round){ return getPrediction(); }
+
+// ----- Easy Trend / Hard Trend -----
+let easyTrendActive=false; let easyTrendSeconds=10; let easyTrendInterval;
+function sendTrendNotification(prediction,probability){if("Notification" in window && Notification.permission==="granted"){new Notification("Easy Trend!",{body:`Next Signal: ${prediction} (${probability}%)`});trendAudio.play();}}
+function highlightTrendButton(pred){removeHighlightButtons(); if(pred==='Big') document.getElementById('big-btn').classList.add('highlight-btn'); else document.getElementById('small-btn').classList.add('highlight-btn');}
+function removeHighlightButtons(){document.getElementById('big-btn').classList.remove('highlight-btn');document.getElementById('small-btn').classList.remove('highlight-btn');}
+function startEasyTrendTimer(){easyTrendSeconds=10;easyTrendInterval=setInterval(()=>{document.getElementById('easy-trend-timer').textContent=`Play Now: ${easyTrendSeconds}s`; easyTrendSeconds--; if(easyTrendSeconds<0){clearInterval(easyTrendInterval); document.getElementById('easy-trend-timer').textContent=''; easyTrendActive=false; removeHighlightButtons();}},1000);}
+function checkEasyTrend(){const pred=getPrediction(); if(pred.probability>=85 && !easyTrendActive){easyTrendActive=true;sendTrendNotification(pred.prediction,pred.probability);highlightTrendButton(pred.prediction);startEasyTrendTimer();} else if(pred.probability<85 && easyTrendActive){easyTrendActive=false;removeHighlightButtons();}}
+
+// ----- Add Result -----
+function addResult(result,timerType){
+  const period=timerType==='30s'?periods[periodIndex30]:periods[periodIndex60];
+  roundsCollection.add({roundNumber:history.length+1,result,timer:timerType,period,timestamp:Date.now(),date:today});
+}
+
+// ----- Automatic Signal Generator (Background Recording) -----
+function autoAddSignal(timerType){
+  const pred=getPrediction();
+  const result = Math.random()*100<=pred.probability? pred.prediction : (pred.prediction==='Big'?'Small':'Big');
+  addResult(result,timerType);
+}
+
+// ----- Wins / Losses -----
+function calculateWinsLosses(){
+  wins30=losses30=wins60=losses60=0;
+  history.forEach(r=>{
+    const pred=getPredictionAtRound(r);
+    if(r.timer==='30s'){if(r.result===pred.prediction) wins30++; else losses30++;}
+    else{if(r.result===pred.prediction) wins60++; else losses60++;}
+  });
+  document.getElementById('wins-30').textContent=wins30;
+  document.getElementById('losses-30').textContent=losses30;
+  document.getElementById('wins-60').textContent=wins60;
+  document.getElementById('losses-60').textContent=losses60;
+}
+
+// ----- Fetch & Limit History upto 10000 -----
+roundsCollection.orderBy("timestamp","desc").limit(10000)
+.onSnapshot(snapshot=>{history=snapshot.docs.map(doc=>doc.data()).reverse();calculateWinsLosses();renderHistory();updatePredictionUI();});
+
+// ----- Render History -----
+function renderHistory(){
+  const list=document.getElementById('history-list'); list.innerHTML='';
+  history.slice(-25).forEach((r,i)=>{ const pred=getPredictionAtRound(r); const li=document.createElement('li'); li.textContent=`${i+1}: Timer:${r.timer}, Period:${r.period}, Actual:${r.result}, Predicted:${pred.prediction}, Prob:${pred.probability}%`; list.appendChild(li);});
+}
+
+// ----- Update Prediction UI -----
+function updatePredictionUI(){
+  const pred=getPrediction();
+  const predEl=document.getElementById('prediction');
+  const probEl=document.getElementById('probability');
+  predEl.textContent=`${pred.prediction}`;
+  probEl.textContent=`${pred.probability}%`;
+  if(pred.prediction==='Big'){predEl.className='prediction-high';highlightTrendButton('Big');}
+  else{predEl.className='prediction-low';highlightTrendButton('Small');}
+}
+
+// ----- Initialize -----
+setInterval(updateTimers,1000);
+setInterval(updatePredictionUI,2000);
+setInterval(checkEasyTrend,2000);
+// Auto background signals
+setInterval(()=>{autoAddSignal('30s');},30000);
+setInterval(()=>{autoAddSignal('60s');},60000);
+</script>
+</head>
+<body>
+<h1>Ultimate AI W
